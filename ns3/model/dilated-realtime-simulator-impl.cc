@@ -101,6 +101,7 @@ DilatedRealtimeSimulatorImpl::DilatedRealtimeSimulatorImpl()
       m_running(false),
       m_mainThreadId(std::this_thread::get_id()),
       m_dilationFactor(1.0),
+      m_startRealNs(0),
       m_originRealNs(0),
       m_endRealNs(0),
       m_retuneCount(0)
@@ -209,7 +210,7 @@ double
 DilatedRealtimeSimulatorImpl::GetRealElapsedS() const
 {
     const uint64_t end = m_running ? HostNowNs() : (m_endRealNs ? m_endRealNs : HostNowNs());
-    return static_cast<double>(end - m_originRealNs) / 1e9;
+    return static_cast<double>(end - m_startRealNs) / 1e9;
 }
 
 DilatedRealtimeSimulatorImpl*
@@ -505,7 +506,8 @@ DilatedRealtimeSimulatorImpl::Run()
         m_stop = false;
         m_running = true;
         m_signalled = false;
-        m_originRealNs = HostNowNs();
+        m_startRealNs = HostNowNs();
+        m_originRealNs = m_startRealNs;
         m_endRealNs = 0;
     }
 

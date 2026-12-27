@@ -226,7 +226,8 @@ class DilatedRealtimeSimulatorImpl : public SimulatorImpl
     std::thread::id m_mainThreadId;
 
     double m_dilationFactor;
-    uint64_t m_originRealNs;
+    uint64_t m_startRealNs;  ///< when Run() started
+    uint64_t m_originRealNs; ///< where dilated time is counted from; moved by a retune
     uint64_t m_endRealNs;
     uint32_t m_retuneCount;
 
