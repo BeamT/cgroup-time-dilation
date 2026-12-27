@@ -1,0 +1,20 @@
+[project]
+name = "cgroup-time-dilation"
+version = "0.1.0"
+description = "Slow down time for containers: a Linux kernel module, a matching ns-3 simulator, and the controller that keeps them in step"
+readme = "README.md"
+license = "GPL-2.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
