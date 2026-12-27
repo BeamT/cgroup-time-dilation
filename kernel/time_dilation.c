@@ -9,11 +9,13 @@
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/hrtimer.h>
 #include <linux/kprobes.h>
 #include <linux/sched.h>
 #include <linux/mm.h>
 #include <linux/mm_types.h>
 #include <linux/cgroup.h>
+#include <linux/compat.h>
 #include <linux/hashtable.h>
 #include <linux/spinlock.h>
 #include <linux/rcupdate.h>
@@ -25,6 +27,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/math64.h>
+#include <linux/overflow.h>
 #include <linux/futex.h>
 #include <linux/socket.h>
 #include <linux/time_namespace.h>
@@ -100,6 +103,14 @@ static struct dilation_entry *current_dilation(void)
 	return e;
 }
 
+/* For hooks below the syscall layer, which 32-bit system calls reach too. The
+ * clock hooks only cover the 64-bit ones, and a process whose waits are
+ * dilated while its clock is not is worse off than one left alone. */
+static struct dilation_entry *waiting_dilation(void)
+{
+	return in_ia32_syscall() ? NULL : current_dilation();
+}
+
 /* real (undilated) clock reading -> virtual (dilated) clock reading.
  * Anchored on the (real_start, virt_start) pair rather than on real_start
  * alone, so a factor change mid-run continues from wherever the virtual
@@ -121,7 +132,12 @@ static u64 dilate_ns(u64 now_ns, u64 real_start_ns, u64 virt_start_ns, u32 facto
  * dilate_ns(), and the piece that makes dilation real rather than cosmetic. */
 static u64 undilate_ns(u64 virtual_ns, u32 factor_permille)
 {
-	return div_u64(virtual_ns * (u64)factor_permille, 1000);
+	u64 scaled;
+
+	/* "Sleep forever" is spelled as a huge timeout: keep it huge. */
+	if (check_mul_overflow(virtual_ns, (u64)factor_permille, &scaled))
+		return KTIME_MAX;
+	return div_u64(scaled, 1000);
 }
 
 /* Absolute virtual deadline -> absolute real deadline, the exact inverse of
@@ -134,7 +150,31 @@ static u64 undilate_abs_ns(u64 virt_deadline_ns, u64 real_start_ns, u64 virt_sta
 {
 	if (virt_deadline_ns <= virt_start_ns)
 		return real_start_ns;
-	return real_start_ns + undilate_ns(virt_deadline_ns - virt_start_ns, factor_permille);
+	return min_t(u64, KTIME_MAX, real_start_ns +
+		     undilate_ns(virt_deadline_ns - virt_start_ns, factor_permille));
+}
+
+/* The same for a deadline on any clock a dilated process can read. */
+static u64 undilate_deadline(struct dilation_entry *e, clockid_t clk, u64 deadline_ns)
+{
+	u64 suspended;
+
+	switch (clk) {
+	case CLOCK_REALTIME:
+		return undilate_abs_ns(deadline_ns, e->real_start_ns, e->virt_real_start_ns,
+				       e->factor_permille);
+	case CLOCK_MONOTONIC:
+		return undilate_abs_ns(deadline_ns, e->mono_start_ns, e->virt_mono_start_ns,
+				       e->factor_permille);
+	case CLOCK_BOOTTIME:
+		suspended = ktime_get_boottime_ns() - ktime_get_ns();
+		if (deadline_ns <= suspended)
+			return deadline_ns;
+		return suspended + undilate_abs_ns(deadline_ns - suspended, e->mono_start_ns,
+						   e->virt_mono_start_ns, e->factor_permille);
+	default:
+		return deadline_ns;
+	}
 }
 
 /* ---- control plane: /proc/time_dilation ---- */
@@ -721,96 +761,30 @@ static struct kprobe epoll_pwait_kp = {
 	.pre_handler = epoll_wait_pre,
 };
 
-/* ---- nanosleep: relative struct timespec in user memory, rewritten in place at entry ---- */
+/* ---- nanosleep and clock_nanosleep: both end up in hrtimer_nanosleep(), with
+ * the timeout already copied out of user memory into a register. Hooking there
+ * instead of at the syscalls leaves the caller's timespec alone: a loop that
+ * reuses one would otherwise have it scaled again on every pass, and a
+ * constant one in read-only memory could not be scaled at all. */
 
-static int nanosleep_pre(struct kprobe *p, struct pt_regs *regs)
+static int hrtimer_nanosleep_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	struct pt_regs *real_regs = (struct pt_regs *)regs->di;
-	struct dilation_entry *e;
-	void __user *rqtp;
-	struct __kernel_timespec ts;
-	u64 requested_ns, real_ns;
+	/* hrtimer_nanosleep(rqtp=di, mode=si, clockid=dx) */
+	struct dilation_entry *e = waiting_dilation();
+	s64 rqtp = (s64)regs->di;
 
-	e = current_dilation();
-	if (!e)
+	if (!e || rqtp <= 0)
 		return 0;
-
-	rqtp = (void __user *)real_regs->di; /* nanosleep(rqtp=di, rmtp=si) */
-	if (!rqtp)
-		return 0;
-	if (copy_from_user(&ts, rqtp, sizeof(ts)))
-		return 0;
-
-	requested_ns = (u64)ts.tv_sec * NSEC_PER_SEC + (u64)ts.tv_nsec;
-	real_ns = undilate_ns(requested_ns, e->factor_permille);
-	ts.tv_sec = real_ns / NSEC_PER_SEC;
-	ts.tv_nsec = real_ns % NSEC_PER_SEC;
-
-	if (copy_to_user(rqtp, &ts, sizeof(ts)))
-		return 0;
+	if ((int)regs->si & HRTIMER_MODE_REL)
+		regs->di = undilate_ns(rqtp, e->factor_permille);
+	else
+		regs->di = undilate_deadline(e, (clockid_t)regs->dx, rqtp);
 	return 0;
 }
 
-static struct kprobe nanosleep_kp = {
-	.symbol_name = "__x64_sys_nanosleep",
-	.pre_handler = nanosleep_pre,
-};
-
-/* ---- clock_nanosleep: glibc's sleep()/usleep() go through this, not plain
- * nanosleep. Handles both relative (flags=0,
- * same scaling as nanosleep) and TIMER_ABSTIME (flags&1, the request is an
- * absolute deadline already expressed in virtual time via our dilated
- * clock_gettime, so it needs the inverse transform, not a plain multiply). */
-
-static int clock_nanosleep_pre(struct kprobe *p, struct pt_regs *regs)
-{
-	struct pt_regs *real_regs = (struct pt_regs *)regs->di;
-	struct dilation_entry *e;
-	int clockid, flags;
-	void __user *rqtp;
-	struct __kernel_timespec ts;
-	u64 requested_ns, result_ns;
-
-	e = current_dilation();
-	if (!e)
-		return 0;
-
-	clockid = (int)real_regs->di;
-	flags = (int)real_regs->si;
-	rqtp = (void __user *)real_regs->dx;
-	if (!rqtp)
-		return 0;
-	if (clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC)
-		return 0;
-	if (copy_from_user(&ts, rqtp, sizeof(ts)))
-		return 0;
-
-	requested_ns = (u64)ts.tv_sec * NSEC_PER_SEC + (u64)ts.tv_nsec;
-
-	if (flags & TIMER_ABSTIME) {
-		/* requested_ns is an absolute virtual-time deadline; convert back
-		 * to the real absolute deadline the kernel should actually wait for. */
-		if (clockid == CLOCK_REALTIME)
-			result_ns = undilate_abs_ns(requested_ns, e->real_start_ns,
-						    e->virt_real_start_ns, e->factor_permille);
-		else
-			result_ns = undilate_abs_ns(requested_ns, e->mono_start_ns,
-						    e->virt_mono_start_ns, e->factor_permille);
-	} else {
-		result_ns = undilate_ns(requested_ns, e->factor_permille);
-	}
-
-	ts.tv_sec = result_ns / NSEC_PER_SEC;
-	ts.tv_nsec = result_ns % NSEC_PER_SEC;
-
-	if (copy_to_user(rqtp, &ts, sizeof(ts)))
-		return 0;
-	return 0;
-}
-
-static struct kprobe clock_nanosleep_kp = {
-	.symbol_name = "__x64_sys_clock_nanosleep",
-	.pre_handler = clock_nanosleep_pre,
+static struct kprobe hrtimer_nanosleep_kp = {
+	.symbol_name = "hrtimer_nanosleep",
+	.pre_handler = hrtimer_nanosleep_pre,
 };
 
 /* ---- futex: the mechanism behind pthread_cond_timedwait(), sem_timedwait()
@@ -1009,7 +983,7 @@ static struct kprobe setsockopt_kp = {
 };
 
 static struct kprobe *kprobes_arr[] = {
-	&poll_kp, &epoll_wait_kp, &epoll_pwait_kp, &nanosleep_kp, &clock_nanosleep_kp,
+	&poll_kp, &epoll_wait_kp, &epoll_pwait_kp, &hrtimer_nanosleep_kp,
 	&futex_wait_kp, &futex_kp, &pselect6_kp, &setsockopt_kp,
 };
 
