@@ -29,6 +29,7 @@
 #include <linux/math64.h>
 #include <linux/overflow.h>
 #include <linux/futex.h>
+#include <linux/unistd.h>
 #include <linux/socket.h>
 #include <linux/time_namespace.h>
 #include <linux/nsproxy.h>
@@ -790,77 +791,60 @@ static struct kprobe hrtimer_nanosleep_kp = {
 /* ---- futex: the mechanism behind pthread_cond_timedwait(), sem_timedwait()
  * and most language runtimes' timed waits.
  *
- * Only FUTEX_WAIT (relative, always CLOCK_MONOTONIC per futex(2)) and the
- * absolute-timeout family FUTEX_WAIT_BITSET / FUTEX_WAIT_REQUEUE_PI /
- * FUTEX_LOCK_PI2 (CLOCK_MONOTONIC, or CLOCK_REALTIME if FUTEX_CLOCK_REALTIME
- * is set) are handled. Other ops reuse the syscall's 4th argument (r10) as
- * val2, an unrelated value that must never be touched. */
+ * Every timed futex operation, from both the classic futex(2) that glibc uses
+ * and the newer futex2 calls, arms its timer through futex_setup_timer(). By
+ * then the timeout is an absolute deadline in the kernel's own memory, so it
+ * can be converted without writing to the caller's timespec. That matters here
+ * more than anywhere else: waiting again on the same deadline after a wakeup
+ * is how condition variables are meant to be used, and a deadline that was
+ * converted in place would be converted again on every pass. */
 
-static int futex_pre(struct kprobe *p, struct pt_regs *regs)
+static int futex_setup_timer_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	struct pt_regs *real_regs = (struct pt_regs *)regs->di;
-	struct dilation_entry *e;
-	int op, cmd;
-	bool clock_realtime;
-	void __user *utime;
-	struct __kernel_timespec ts;
-	u64 requested_ns, result_ns;
+	/* futex_setup_timer(ktime_t *time=di, ...); NULL means wait forever */
+	struct dilation_entry *e = waiting_dilation();
+	ktime_t *time = (ktime_t *)regs->di;
+	const struct pt_regs *sys = task_pt_regs(current);
+	clockid_t clk;
+	u64 now;
+	int cmd;
 
-	e = current_dilation();
-	if (!e)
+	if (!e || !time)
 		return 0;
 
-	op = (int)real_regs->si; /* futex(uaddr=di, op=si, val=dx, utime=r10, uaddr2=r8, val3=r9) */
-	cmd = op & FUTEX_CMD_MASK;
-	clock_realtime = !!(op & FUTEX_CLOCK_REALTIME);
-
-	if (cmd != FUTEX_WAIT && cmd != FUTEX_WAIT_BITSET &&
-	    cmd != FUTEX_WAIT_REQUEUE_PI && cmd != FUTEX_LOCK_PI2)
+	switch (sys->orig_ax) {
+	case __NR_futex: /* (uaddr=di, op=si, val=dx, timeout=r10, ...) */
+		cmd = (int)sys->si & FUTEX_CMD_MASK;
+		if (cmd == FUTEX_WAIT) {
+			/* The one relative timeout. The kernel has already added
+			 * it to the current time, so only the rest is scaled. */
+			now = ktime_get_ns();
+			if (*time > now)
+				*time = min_t(u64, KTIME_MAX, now +
+					      undilate_ns(*time - now, e->factor_permille));
+			return 0;
+		}
+		clk = cmd == FUTEX_LOCK_PI || ((int)sys->si & FUTEX_CLOCK_REALTIME) ?
+			      CLOCK_REALTIME : CLOCK_MONOTONIC;
+		break;
+	case __NR_futex_waitv: /* (waiters=di, nr=si, flags=dx, timeout=r10, clockid=r8) */
+		clk = (clockid_t)sys->r8;
+		break;
+	case __NR_futex_wait: /* (uaddr=di, val=si, mask=dx, flags=r10, timeout=r8, clockid=r9) */
+		clk = (clockid_t)sys->r9;
+		break;
+	default:
+		/* restart_syscall(2): this deadline was converted before the
+		 * wait was interrupted. */
 		return 0;
-
-	utime = (void __user *)real_regs->r10;
-	if (!utime)
-		return 0;
-	if (copy_from_user(&ts, utime, sizeof(ts)))
-		return 0;
-
-	requested_ns = (u64)ts.tv_sec * NSEC_PER_SEC + (u64)ts.tv_nsec;
-
-	if (cmd == FUTEX_WAIT) {
-		result_ns = undilate_ns(requested_ns, e->factor_permille);
-	} else {
-		/* Absolute deadline already expressed in virtual time via our
-		 * dilated clock_gettime -- same anchor-relative inverse
-		 * transform as clock_nanosleep's TIMER_ABSTIME case above. */
-		if (clock_realtime)
-			result_ns = undilate_abs_ns(requested_ns, e->real_start_ns,
-						    e->virt_real_start_ns, e->factor_permille);
-		else
-			result_ns = undilate_abs_ns(requested_ns, e->mono_start_ns,
-						    e->virt_mono_start_ns, e->factor_permille);
 	}
-
-	ts.tv_sec = result_ns / NSEC_PER_SEC;
-	ts.tv_nsec = result_ns % NSEC_PER_SEC;
-
-	if (copy_to_user(utime, &ts, sizeof(ts)))
-		return 0;
+	*time = undilate_deadline(e, clk, *time);
 	return 0;
 }
 
-/* futex2's futex_wait(2), syscall 455. */
-static struct kprobe futex_wait_kp = {
-	.symbol_name = "__x64_sys_futex_wait",
-	.pre_handler = futex_pre,
-};
-
-/* Classic futex(2), syscall 202: the one glibc uses. __x64_sys_futex_wait
- * above belongs to the SEPARATE futex2 syscall. Hooking only that one leaves
- * condition-variable waits at real speed while the clock is dilated, and a
- * tick loop built on them then races ahead of its own clock and spins. */
-static struct kprobe futex_kp = {
-	.symbol_name = "__x64_sys_futex",
-	.pre_handler = futex_pre,
+static struct kprobe futex_setup_timer_kp = {
+	.symbol_name = "futex_setup_timer",
+	.pre_handler = futex_setup_timer_pre,
 };
 
 /* ---- pselect6: the timeout (5th syscall arg, r8) is a relative struct
@@ -984,7 +968,7 @@ static struct kprobe setsockopt_kp = {
 
 static struct kprobe *kprobes_arr[] = {
 	&poll_kp, &epoll_wait_kp, &epoll_pwait_kp, &hrtimer_nanosleep_kp,
-	&futex_wait_kp, &futex_kp, &pselect6_kp, &setsockopt_kp,
+	&futex_setup_timer_kp, &pselect6_kp, &setsockopt_kp,
 };
 
 /* ---- module init/exit ---- */
