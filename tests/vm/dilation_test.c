@@ -536,24 +536,34 @@ static void run_spin(double factor, int timens, double virt_s)
 		name, detail);
 }
 
-/* Raising the factor of a live cgroup must bend its clock, never step it. */
+/* Changing the factor of a live cgroup must bend its clock, never step it. Done
+ * many times over, because a step only shows when a read lands on the change. */
 static void run_retag(int timens)
 {
 	struct job j;
 	char detail[160];
-	double t1, want;
+	unsigned int factor = 2, last_factor = 2;
+	double t, prev, want = 0;
+	int changes = 0;
 
-	start(&j, "retag", 2000, timens, "--spin", "1.5");
-	usleep(2000000);
-	t1 = now_s(CLOCK_MONOTONIC) - j.t0;
-	tag(j.cgid, 6000);
-	reap(&j, 1, 12);
+	start(&j, "retag", factor * 1000, timens, "--spin", "0.5");
+	prev = j.t0;
+	while (waitpid(j.pid, NULL, WNOHANG) != j.pid && changes < 500) {
+		usleep(20000);
+		factor = 2 + (factor * 5 + 1) % 7;
+		tag(j.cgid, factor * 1000);
+		t = now_s(CLOCK_MONOTONIC);
+		want += (t - prev) / last_factor;
+		last_factor = factor;
+		prev = t;
+		changes++;
+	}
+	j.done = 1;
 	finish(&j);
-	want = t1 / 2 + (j.real_s - t1) / 6;
-	snprintf(detail, sizeof(detail), "own clock %.3fs, want %.3fs, back %.0fns", j.virt_mono,
-		 want, j.back * 1e9);
-	verdict(j.done && j.reported && near(j.virt_mono, want, 0.08) && j.back == 0,
-		timens ? "factor 2 -> 6 while running, vDSO" : "factor 2 -> 6 while running, syscall",
+	snprintf(detail, sizeof(detail), "%d changes, own clock %.3fs, want %.3fs, back %.0fns",
+		 changes, j.virt_mono, want, j.back * 1e9);
+	verdict(j.reported && near(j.virt_mono, want, 0.04) && j.back == 0,
+		timens ? "factor changes while running, vDSO" : "factor changes while running, syscall",
 		detail);
 }
 

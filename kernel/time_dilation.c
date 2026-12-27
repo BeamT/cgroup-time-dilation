@@ -8,6 +8,7 @@
  * README.md for the control interface and docs/design.md for how it works.
  */
 #include <linux/module.h>
+#include <linux/delay.h>
 #include <linux/kernel.h>
 #include <linux/hrtimer.h>
 #include <linux/kprobes.h>
@@ -43,23 +44,26 @@
 
 #define DILATION_HASH_BITS 8
 
-/* A tagged cgroup's virtual clock is piecewise-linear: it advances at
- * 1/factor of real time from (real_start_ns -> virt_real_start_ns) onward.
- * Keeping the VIRTUAL anchor separately from the REAL one is what makes a
- * re-tag (changing a live cgroup's factor) continuous. With a single anchor,
- * `set` on an already-tagged cgroup would reset both to "now" and the
- * process's clock would JUMP FORWARD by the entire dilation accumulated so
- * far: for a 4x factor 100 real seconds in, a 75-second instantaneous jump on
- * a clock the process has every right to treat as monotonic. */
+/* How far ahead a factor change is scheduled. Only has to outlast publishing the
+ * new entry to every CPU. */
+#define SWITCH_DELAY_NS (1 * NSEC_PER_MSEC)
+
+/* A tagged cgroup's virtual clock is piecewise-linear. It passes through the
+ * point (real_start_ns, virt_real_start_ns), advancing at 1/factor of real time
+ * after it and at 1/prev_factor before it. MONOTONIC has its own such point.
+ *
+ * Changing the factor of a live cgroup picks a new point on the current line,
+ * slightly in the FUTURE (see SWITCH_DELAY_NS). Until that moment the old and
+ * the new entry describe the same line, so it does not matter which of them a
+ * concurrent reader finds, and the clock bends without ever stepping. */
 struct dilation_entry {
 	u64 cgroup_id;
 	u32 factor_permille;
-	/* Real (host) clock readings at the moment this factor took effect. */
+	u32 prev_factor_permille; /* 1000, real time, for a first tag */
+	/* Real (host) clock readings at the moment this factor takes effect. */
 	u64 real_start_ns;
 	u64 mono_start_ns;
-	/* Virtual clock readings at that same moment -- equal to the real
-	 * anchors for a cgroup being tagged for the first time, and equal to
-	 * the previous entry's dilated value at the changeover for a re-tag. */
+	/* Virtual clock readings at that same moment. */
 	u64 virt_real_start_ns;
 	u64 virt_mono_start_ns;
 	/* How each exec inside this cgroup was handled. The two paths cost
@@ -73,6 +77,7 @@ struct dilation_entry {
 
 static DEFINE_HASHTABLE(dilation_table, DILATION_HASH_BITS);
 static bool g_vdso_rate_ok;
+static struct delayed_work vdso_refresh_work;
 static DEFINE_SPINLOCK(dilation_write_lock);
 
 static struct dilation_entry *lookup_dilation_locked(u64 cgroup_id)
@@ -114,25 +119,9 @@ static struct dilation_entry *waiting_dilation(void)
 	return in_ia32_syscall() ? NULL : current_dilation();
 }
 
-/* real (undilated) clock reading -> virtual (dilated) clock reading.
- * Anchored on the (real_start, virt_start) pair rather than on real_start
- * alone, so a factor change mid-run continues from wherever the virtual
- * clock had already reached instead of snapping back to real time. */
-static u64 dilate_ns(u64 now_ns, u64 real_start_ns, u64 virt_start_ns, u32 factor_permille)
-{
-	u64 elapsed, elapsed_dilated;
-
-	if (now_ns <= real_start_ns)
-		return virt_start_ns;
-	elapsed = now_ns - real_start_ns;
-	elapsed_dilated = div_u64(elapsed * 1000ULL, factor_permille);
-	return virt_start_ns + elapsed_dilated;
-}
-
-/* virtual (dilated) duration -> real (undilated) duration: multiply by factor.
- * Used for scaling a requested sleep/wait duration so the real wall-clock
- * block actually takes factor-times longer -- the inverse operation of
- * dilate_ns(), and the piece that makes dilation real rather than cosmetic. */
+/* virtual (dilated) duration -> real duration. Scaling a requested wait is what
+ * makes dilation real rather than cosmetic: the wall-clock block takes
+ * factor-times longer. */
 static u64 undilate_ns(u64 virtual_ns, u32 factor_permille)
 {
 	u64 scaled;
@@ -143,18 +132,39 @@ static u64 undilate_ns(u64 virtual_ns, u32 factor_permille)
 	return div_u64(scaled, 1000);
 }
 
-/* Absolute virtual deadline -> absolute real deadline, the exact inverse of
- * dilate_ns() above. Used by every hooked wait that carries a TIMER_ABSTIME/
- * FUTEX absolute timeout: those deadlines were computed by the process from
- * a clock read this module already dilated, so undoing the transform needs
- * the same anchor pair, not a bare multiply. */
-static u64 undilate_abs_ns(u64 virt_deadline_ns, u64 real_start_ns, u64 virt_start_ns,
-			   u32 factor_permille)
+/* real clock reading -> virtual clock reading */
+static u64 dilate_ns(struct dilation_entry *e, u64 now_ns, u64 real_start_ns, u64 virt_start_ns)
 {
-	if (virt_deadline_ns <= virt_start_ns)
-		return real_start_ns;
+	if (now_ns < real_start_ns)
+		return virt_start_ns -
+		       div_u64((real_start_ns - now_ns) * 1000ULL, e->prev_factor_permille);
+	return virt_start_ns + div_u64((now_ns - real_start_ns) * 1000ULL, e->factor_permille);
+}
+
+static u64 dilate_real_ns(struct dilation_entry *e, u64 now_ns)
+{
+	return dilate_ns(e, now_ns, e->real_start_ns, e->virt_real_start_ns);
+}
+
+static u64 dilate_mono_ns(struct dilation_entry *e, u64 now_ns)
+{
+	return dilate_ns(e, now_ns, e->mono_start_ns, e->virt_mono_start_ns);
+}
+
+/* Absolute virtual deadline -> absolute real deadline, the inverse of
+ * dilate_ns(). A process computes such a deadline from a clock this module has
+ * already dilated, so undoing it needs the same anchors, not a bare multiply. */
+static u64 undilate_abs_ns(struct dilation_entry *e, u64 virt_deadline_ns, u64 real_start_ns,
+			   u64 virt_start_ns)
+{
+	u64 before;
+
+	if (virt_deadline_ns < virt_start_ns) {
+		before = undilate_ns(virt_start_ns - virt_deadline_ns, e->prev_factor_permille);
+		return before < real_start_ns ? real_start_ns - before : 0;
+	}
 	return min_t(u64, KTIME_MAX, real_start_ns +
-		     undilate_ns(virt_deadline_ns - virt_start_ns, factor_permille));
+		     undilate_ns(virt_deadline_ns - virt_start_ns, e->factor_permille));
 }
 
 /* The same for a deadline on any clock a dilated process can read. */
@@ -164,17 +174,15 @@ static u64 undilate_deadline(struct dilation_entry *e, clockid_t clk, u64 deadli
 
 	switch (clk) {
 	case CLOCK_REALTIME:
-		return undilate_abs_ns(deadline_ns, e->real_start_ns, e->virt_real_start_ns,
-				       e->factor_permille);
+		return undilate_abs_ns(e, deadline_ns, e->real_start_ns, e->virt_real_start_ns);
 	case CLOCK_MONOTONIC:
-		return undilate_abs_ns(deadline_ns, e->mono_start_ns, e->virt_mono_start_ns,
-				       e->factor_permille);
+		return undilate_abs_ns(e, deadline_ns, e->mono_start_ns, e->virt_mono_start_ns);
 	case CLOCK_BOOTTIME:
 		suspended = ktime_get_boottime_ns() - ktime_get_ns();
 		if (deadline_ns <= suspended)
 			return deadline_ns;
-		return suspended + undilate_abs_ns(deadline_ns - suspended, e->mono_start_ns,
-						   e->virt_mono_start_ns, e->factor_permille);
+		return suspended + undilate_abs_ns(e, deadline_ns - suspended, e->mono_start_ns,
+						   e->virt_mono_start_ns);
 	default:
 		return deadline_ns;
 	}
@@ -243,35 +251,37 @@ static ssize_t dilation_write(struct file *file, const char __user *buf, size_t 
 			return -ENOMEM;
 		e->cgroup_id = cgroup_id_val;
 		e->factor_permille = factor;
-		e->real_start_ns = ktime_get_real_ns();
-		e->mono_start_ns = ktime_get_ns();
 
 		spin_lock(&dilation_write_lock);
+		e->real_start_ns = ktime_get_real_ns() + SWITCH_DELAY_NS;
+		e->mono_start_ns = ktime_get_ns() + SWITCH_DELAY_NS;
 		old = lookup_dilation_locked(cgroup_id_val);
 		if (old) {
-			/* Re-tag of a live cgroup: continue its virtual clock
-			 * from where the previous factor had already taken it,
-			 * rather than resetting it to real time. Computed
-			 * inside the lock, off the same ktime readings taken
-			 * just above, so the changeover is a slope change with
-			 * no step in value. */
-			e->virt_real_start_ns = dilate_ns(e->real_start_ns, old->real_start_ns,
-							  old->virt_real_start_ns,
-							  old->factor_permille);
-			e->virt_mono_start_ns = dilate_ns(e->mono_start_ns, old->mono_start_ns,
-							  old->virt_mono_start_ns,
-							  old->factor_permille);
+			e->prev_factor_permille = old->factor_permille;
+			e->virt_real_start_ns = dilate_real_ns(old, e->real_start_ns);
+			e->virt_mono_start_ns = dilate_mono_ns(old, e->mono_start_ns);
 			atomic_set(&e->vdso_rate_execs, atomic_read(&old->vdso_rate_execs));
 			atomic_set(&e->vdso_suppressed_execs, atomic_read(&old->vdso_suppressed_execs));
-			hash_del_rcu(&old->node);
+			/* One atomic swap. Removing the old entry first would let
+			 * a reader find none and see undilated time. */
+			hlist_replace_rcu(&old->node, &e->node);
 		} else {
-			/* First tag: the virtual clock starts out agreeing with
-			 * the real one and diverges from here. */
+			/* First tag: the virtual clock agrees with the real one
+			 * and diverges from here. */
+			e->prev_factor_permille = 1000;
 			e->virt_real_start_ns = e->real_start_ns;
 			e->virt_mono_start_ns = e->mono_start_ns;
+			hash_add_rcu(dilation_table, &e->node, cgroup_id_val);
 		}
-		hash_add_rcu(dilation_table, &e->node, cgroup_id_val);
 		spin_unlock(&dilation_write_lock);
+
+		/* Return once the new factor is in force everywhere, the pages of
+		 * running processes included. */
+		fsleep(SWITCH_DELAY_NS / NSEC_PER_USEC);
+		if (g_vdso_rate_ok) {
+			mod_delayed_work(system_wq, &vdso_refresh_work, 0);
+			flush_delayed_work(&vdso_refresh_work);
+		}
 
 		if (old)
 			call_rcu(&old->rcu, free_entry_rcu);
@@ -339,9 +349,9 @@ static int clock_gettime_ret(struct kretprobe_instance *ri, struct pt_regs *regs
 
 	now = timespec64_to_ns(&ts);
 	if (data->which_clock == CLOCK_REALTIME) {
-		dilated = dilate_ns(now, e->real_start_ns, e->virt_real_start_ns, e->factor_permille);
+		dilated = dilate_real_ns(e, now);
 	} else if (data->which_clock == CLOCK_MONOTONIC) {
-		dilated = dilate_ns(now, e->mono_start_ns, e->virt_mono_start_ns, e->factor_permille);
+		dilated = dilate_mono_ns(e, now);
 	} else {
 		/* CLOCK_BOOTTIME has no anchor pair of its own: it is dilated
 		 * CLOCK_MONOTONIC plus the time spent suspended, the same
@@ -353,8 +363,7 @@ static int clock_gettime_ret(struct kretprobe_instance *ri, struct pt_regs *regs
 		u64 now_boot = ktime_get_boottime_ns();
 		u64 boot_minus_mono = now_boot - now_mono;
 
-		dilated = dilate_ns(now - boot_minus_mono, e->mono_start_ns, e->virt_mono_start_ns,
-				    e->factor_permille) + boot_minus_mono;
+		dilated = dilate_mono_ns(e, now - boot_minus_mono) + boot_minus_mono;
 	}
 
 	ts = ns_to_timespec64(dilated);
@@ -404,7 +413,7 @@ static int gettimeofday_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 		return 0;
 
 	now = (u64)tv.tv_sec * NSEC_PER_SEC + (u64)tv.tv_usec * NSEC_PER_USEC;
-	dilated = dilate_ns(now, e->real_start_ns, e->virt_real_start_ns, e->factor_permille);
+	dilated = dilate_real_ns(e, now);
 	ts = ns_to_timespec64(dilated);
 	tv.tv_sec = ts.tv_sec;
 	tv.tv_usec = ts.tv_nsec / NSEC_PER_USEC;
@@ -534,7 +543,7 @@ static struct kretprobe setsockopt_rp = {
 
 static struct vdso_time_data **g_vdso_k_time_data;
 
-static struct delayed_work vdso_refresh_work;
+static DEFINE_RAW_SPINLOCK(vdso_page_lock);
 /* Re-anchoring cadence. Correctness does not depend on it being short: both
  * the vDSO page and dilate_ns() advance at the same scaled rate between
  * refreshes, so this only has to track the kernel's own NTP adjustments to
@@ -563,30 +572,31 @@ static void set_coarse_base(struct vdso_clock *ovc, int clk, u64 ns)
 	ovc->basetime[clk].nsec = rem;
 }
 
-/* Writes one scaled clocksource base into the namespace page, under the same
- * even/odd sequence protocol the vDSO reader retries on. */
+/* Opens a page's clock for writing, under the same even/odd sequence protocol
+ * the vDSO reader retries on.
+ *
+ * Force an ODD sequence rather than assuming the current value is even and
+ * incrementing. The kernel initialises a time-namespace page with seq = 1 (odd)
+ * on purpose: timens pages take the vDSO's slow path, which never consults the
+ * sequence, so the parity invariant every other vdso_clock obeys does not hold
+ * here. Incrementing twice from an odd start leaves it odd, and readers, which
+ * spin while it is odd, would block for good. */
+static void begin_scaled_clock(struct vdso_clock *ovc)
+{
+	WRITE_ONCE(ovc->seq, ovc->seq | 1);
+	/* The counter is read after this. A reader that still gets away with the
+	 * old values has then read the counter earlier, and so an earlier time. */
+	smp_mb();
+}
+
 static void write_scaled_clock(struct vdso_clock *ovc, const struct vdso_clock *rvc,
 			       u32 factor_permille, u64 cycles)
 {
 	u32 mult = (u32)div_u64((u64)rvc->mult * 1000ULL, factor_permille);
-	u32 seq = ovc->seq;
 
 	if (!mult)
 		mult = 1;
 
-	/* Force an ODD sequence for the duration of the write, rather than
-	 * assuming the current value is even and incrementing. The kernel
-	 * initialises a time-namespace page with seq = 1 (odd) on purpose --
-	 * timens pages take the vDSO's slow path, which never consults the
-	 * sequence, so the parity invariant every other vdso_clock obeys does
-	 * not hold here. Blindly incrementing twice from an odd start leaves it
-	 * odd, which inverts the reader's test: vdso_read_begin() spins while
-	 * seq is odd, so readers would block permanently and, worse, would
-	 * consider the window DURING the write the readable one. */
-	if (!(seq & 1))
-		seq++;
-	ovc->seq = seq;
-	smp_wmb();
 	ovc->clock_mode = rvc->clock_mode;
 	ovc->mask = rvc->mask;
 	ovc->shift = rvc->shift;
@@ -602,7 +612,20 @@ static void write_scaled_clock(struct vdso_clock *ovc, const struct vdso_clock *
 static void finish_scaled_clock(struct vdso_clock *ovc)
 {
 	smp_wmb();
-	ovc->seq++;              /* now even: readable */
+	WRITE_ONCE(ovc->seq, ovc->seq + 1); /* now even: readable */
+}
+
+/* What a page this module filled earlier reads at `cycles`, computed the way the
+ * vDSO does. 0 for a page still in the state the kernel created it in. */
+static u64 read_scaled_mono(const struct vdso_clock *vc, u64 cycles)
+{
+	const struct vdso_timestamp *base = &vc->basetime[CLOCK_MONOTONIC];
+	u64 delta = cycles - vc->cycle_last;
+
+	if (vc->clock_mode != VDSO_CLOCKMODE_TSC || cycles < vc->cycle_last ||
+	    delta > div_u64(U64_MAX - base->nsec, vc->mult))
+		return 0;
+	return base->sec * NSEC_PER_SEC + ((base->nsec + delta * vc->mult) >> vc->shift);
 }
 
 /* Fills `tns`'s private vvar page with a rate-scaled copy of the system clock,
@@ -610,9 +633,10 @@ static void finish_scaled_clock(struct vdso_clock *ovc)
 static void refresh_timens_vdso(struct time_namespace *tns, struct dilation_entry *e)
 {
 	struct vdso_time_data *root, *ours;
-	struct vdso_clock *rvc, *ovc;
+	struct vdso_clock *rvc, *ovc, *raw, *oraw;
 	u64 cycles, now_mono, now_real, now_boot, now_tai, now_raw;
-	u64 virt_mono, virt_real;
+	u64 virt_mono, virt_real, page_mono;
+	unsigned long flags;
 
 	/* vvar_page is NULL for the root time namespace, so this one test covers
 	 * both "no namespace of its own" and "nothing private to write into",
@@ -635,6 +659,16 @@ static void refresh_timens_vdso(struct time_namespace *tns, struct dilation_entr
 	if (!ours)
 		return;
 
+	/* Two writers can meet here: the refresh worker and an exec. */
+	raw_spin_lock_irqsave(&vdso_page_lock, flags);
+
+	ovc = &ours->clock_data[CS_HRES_COARSE];
+	raw = &root->clock_data[CS_RAW];
+	oraw = &ours->clock_data[CS_RAW];
+	begin_scaled_clock(ovc);
+	if (raw->clock_mode == VDSO_CLOCKMODE_TSC)
+		begin_scaled_clock(oraw);
+
 	/* One counter read, one set of clock reads, used for every base below,
 	 * so all of them are anchored to the same instant. */
 	cycles = rdtsc_ordered();
@@ -644,10 +678,18 @@ static void refresh_timens_vdso(struct time_namespace *tns, struct dilation_entr
 	now_tai = ktime_get_clocktai_ns();
 	now_raw = ktime_get_raw_ns();
 
-	virt_mono = dilate_ns(now_mono, e->mono_start_ns, e->virt_mono_start_ns, e->factor_permille);
-	virt_real = dilate_ns(now_real, e->real_start_ns, e->virt_real_start_ns, e->factor_permille);
+	virt_mono = dilate_mono_ns(e, now_mono);
+	virt_real = dilate_real_ns(e, now_real);
 
-	ovc = &ours->clock_data[CS_HRES_COARSE];
+	/* The page keeps ticking at its old rate until it is rewritten here, so
+	 * after a factor was raised it reads slightly ahead. Carry on from what
+	 * it says rather than step a clock back under a running process. */
+	page_mono = read_scaled_mono(ovc, cycles);
+	if (page_mono > virt_mono) {
+		virt_real += page_mono - virt_mono;
+		virt_mono = page_mono;
+	}
+
 	write_scaled_clock(ovc, rvc, e->factor_permille, cycles);
 	set_hres_base(ovc, CLOCK_REALTIME, virt_real);
 	set_hres_base(ovc, CLOCK_MONOTONIC, virt_mono);
@@ -660,20 +702,19 @@ static void refresh_timens_vdso(struct time_namespace *tns, struct dilation_entr
 	set_coarse_base(ovc, CLOCK_MONOTONIC_COARSE, virt_mono);
 	finish_scaled_clock(ovc);
 
-	rvc = &root->clock_data[CS_RAW];
-	ovc = &ours->clock_data[CS_RAW];
-	if (rvc->clock_mode == VDSO_CLOCKMODE_TSC) {
-		write_scaled_clock(ovc, rvc, e->factor_permille, cycles);
+	if (raw->clock_mode == VDSO_CLOCKMODE_TSC) {
+		write_scaled_clock(oraw, raw, e->factor_permille, cycles);
 		/* CLOCK_MONOTONIC_RAW has no anchor of its own; keeping it a fixed
 		 * distance from dilated CLOCK_MONOTONIC keeps it monotonic and
 		 * scaled, which is all any caller can rely on. */
-		set_hres_base(ovc, CLOCK_MONOTONIC_RAW, virt_mono + (now_raw - now_mono));
-		finish_scaled_clock(ovc);
+		set_hres_base(oraw, CLOCK_MONOTONIC_RAW, virt_mono + (now_raw - now_mono));
+		finish_scaled_clock(oraw);
 	}
 
 	ours->tz_minuteswest = root->tz_minuteswest;
 	ours->tz_dsttime = root->tz_dsttime;
 	ours->hrtimer_res = root->hrtimer_res;
+	raw_spin_unlock_irqrestore(&vdso_page_lock, flags);
 }
 
 /* Walks live tasks once per tick and refreshes the namespace page of every
@@ -1024,8 +1065,8 @@ static void init_vdso_rate_dilation(void)
 			root->clock_data[CS_HRES_COARSE].clock_mode);
 		return;
 	}
-	g_vdso_rate_ok = true;
 	INIT_DELAYED_WORK(&vdso_refresh_work, vdso_refresh_fn);
+	g_vdso_rate_ok = true;
 	schedule_delayed_work(&vdso_refresh_work, msecs_to_jiffies(VDSO_REFRESH_MS));
 	pr_info("time_dilation: vDSO rate dilation active (per-time-namespace scaled clock)\n");
 }
@@ -1070,9 +1111,9 @@ static void __exit time_dilation_exit(void)
 	struct hlist_node *tmp;
 	int bkt;
 
+	remove_proc_entry("time_dilation", NULL); /* no more writers */
 	if (g_vdso_rate_ok)
 		cancel_delayed_work_sync(&vdso_refresh_work);
-	remove_proc_entry("time_dilation", NULL);
 	unregister_kprobes(kprobes_arr, ARRAY_SIZE(kprobes_arr));
 	unregister_kretprobes(kretprobes_arr, ARRAY_SIZE(kretprobes_arr));
 
