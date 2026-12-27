@@ -30,11 +30,13 @@
 #include <linux/overflow.h>
 #include <linux/futex.h>
 #include <linux/unistd.h>
+#include <linux/net.h>
 #include <linux/socket.h>
 #include <linux/time_namespace.h>
 #include <linux/nsproxy.h>
 #include <linux/sched/signal.h>
 #include <linux/workqueue.h>
+#include <net/sock.h>
 #include <vdso/datapage.h>
 #include <asm/vdso/clocksource.h>
 #include <asm/tsc.h>
@@ -419,6 +421,79 @@ static struct kretprobe gettimeofday_rp = {
 	.maxactive = 64,
 };
 
+/* ---- setsockopt: SO_RCVTIMEO/SO_SNDTIMEO -- a per-socket deadline the
+ * kernel enforces internally, in the blocking waits underneath connect(),
+ * recv(), send(), ... . Those waits never take the timeout as a syscall
+ * argument, so there is no single blocking syscall to hook. Scaling the value
+ * the socket has just stored has the same effect: every later wait on the
+ * socket uses it.
+ *
+ * The caller's timeval is never written to. Code commonly passes one timeval
+ * for both options, and converting it in place would convert it twice. */
+
+struct setsockopt_data {
+	int fd;
+	int optname; /* 0: not a timeout, nothing to do on return */
+};
+
+static int setsockopt_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct pt_regs *real_regs = (struct pt_regs *)regs->di;
+	struct setsockopt_data *data = (struct setsockopt_data *)ri->data;
+
+	/* setsockopt(fd=di, level=si, optname=dx, optval=r10, optlen=r8) */
+	data->fd = (int)real_regs->di;
+	data->optname = 0;
+	/* optname's numbering is only unique within a level. */
+	if ((int)real_regs->si != SOL_SOCKET)
+		return 0;
+	switch ((int)real_regs->dx) {
+	case SO_RCVTIMEO_OLD:
+	case SO_SNDTIMEO_OLD:
+	case SO_RCVTIMEO_NEW:
+	case SO_SNDTIMEO_NEW:
+		data->optname = (int)real_regs->dx;
+	}
+	return 0;
+}
+
+static int setsockopt_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct setsockopt_data *data = (struct setsockopt_data *)ri->data;
+	struct dilation_entry *e;
+	struct socket *sock;
+	long *timeo, jiffies_real;
+	int err;
+
+	if (!data->optname || regs_return_value(regs))
+		return 0;
+	e = current_dilation();
+	if (!e)
+		return 0;
+	sock = sockfd_lookup(data->fd, &err);
+	if (!sock)
+		return 0;
+
+	if (data->optname == SO_RCVTIMEO_OLD || data->optname == SO_RCVTIMEO_NEW)
+		timeo = &sock->sk->sk_rcvtimeo;
+	else
+		timeo = &sock->sk->sk_sndtimeo;
+	jiffies_real = READ_ONCE(*timeo);
+	/* 0 only polls and MAX_SCHEDULE_TIMEOUT never expires. */
+	if (jiffies_real > 0 && jiffies_real != MAX_SCHEDULE_TIMEOUT)
+		WRITE_ONCE(*timeo, min_t(u64, MAX_SCHEDULE_TIMEOUT,
+					 undilate_ns(jiffies_real, e->factor_permille)));
+	sockfd_put(sock);
+	return 0;
+}
+
+static struct kretprobe setsockopt_rp = {
+	.kp.symbol_name = "__x64_sys_setsockopt",
+	.handler = setsockopt_ret,
+	.entry_handler = setsockopt_entry,
+	.data_size = sizeof(struct setsockopt_data),
+	.maxactive = 64,
+};
 
 /* ---- vDSO rate dilation --------------------------------------------------
  *
@@ -705,7 +780,7 @@ static struct kretprobe vdso_rp = {
 	.maxactive = 32,
 };
 
-static struct kretprobe *kretprobes_arr[] = { &clock_gettime_rp, &gettimeofday_rp, &vdso_rp };
+static struct kretprobe *kretprobes_arr[] = { &clock_gettime_rp, &gettimeofday_rp, &vdso_rp, &setsockopt_rp };
 
 /* The poll family counts milliseconds in an int, and a negative one would mean
  * "block forever". */
@@ -904,90 +979,9 @@ static struct kprobe ppoll_kp = {
 	.pre_handler = ppoll_pre,
 };
 
-/* ---- setsockopt: SO_RCVTIMEO/SO_SNDTIMEO -- a per-socket deadline the
- * kernel enforces internally, in the blocking waits underneath connect(),
- * recv(), send(), ... . Those waits never take the timeout as a syscall
- * argument, so there is no single blocking syscall to hook. Scaling the value
- * at the one point the PROCESS hands it to the kernel has the same effect:
- * every later consumer of sk->sk_rcvtimeo/sk->sk_sndtimeo inherits it.
- *
- * Handles both ABI generations: SO_RCVTIMEO_OLD/SO_SNDTIMEO_OLD (struct
- * __kernel_old_timeval) and SO_RCVTIMEO_NEW/SO_SNDTIMEO_NEW (struct
- * __kernel_sock_timeval). Scoped to level == SOL_SOCKET, because optname's
- * numbering is only unique within a level. */
-
-
-static int setsockopt_pre(struct kprobe *p, struct pt_regs *regs)
-{
-	struct pt_regs *real_regs = (struct pt_regs *)regs->di;
-	struct dilation_entry *e;
-	int level, optname, optlen;
-	void __user *optval;
-
-	e = current_dilation();
-	if (!e)
-		return 0;
-
-	/* setsockopt(fd=di, level=si, optname=dx, optval=r10, optlen=r8) */
-	level = (int)real_regs->si;
-	if (level != SOL_SOCKET)
-		return 0;
-
-	optname = (int)real_regs->dx;
-	optval = (void __user *)real_regs->r10;
-	optlen = (int)real_regs->r8;
-	if (!optval)
-		return 0;
-
-	if (optname == SO_RCVTIMEO_OLD || optname == SO_SNDTIMEO_OLD) {
-		struct __kernel_old_timeval tv;
-		u64 requested_ns, real_ns;
-
-		if (optlen < (int)sizeof(tv))
-			return 0;
-		if (copy_from_user(&tv, optval, sizeof(tv)))
-			return 0;
-
-		requested_ns = (u64)tv.tv_sec * NSEC_PER_SEC + (u64)tv.tv_usec * NSEC_PER_USEC;
-		if (requested_ns == 0) /* 0 = block forever: nothing to scale */
-			return 0;
-		real_ns = undilate_ns(requested_ns, e->factor_permille);
-		tv.tv_sec = real_ns / NSEC_PER_SEC;
-		tv.tv_usec = (real_ns % NSEC_PER_SEC) / NSEC_PER_USEC;
-
-		if (copy_to_user(optval, &tv, sizeof(tv)))
-			return 0;
-	} else if (optname == SO_RCVTIMEO_NEW || optname == SO_SNDTIMEO_NEW) {
-		struct __kernel_sock_timeval tv;
-		u64 requested_ns, real_ns;
-
-		if (optlen < (int)sizeof(tv))
-			return 0;
-		if (copy_from_user(&tv, optval, sizeof(tv)))
-			return 0;
-
-		requested_ns = (u64)tv.tv_sec * NSEC_PER_SEC + (u64)tv.tv_usec * NSEC_PER_USEC;
-		if (requested_ns == 0)
-			return 0;
-		real_ns = undilate_ns(requested_ns, e->factor_permille);
-		tv.tv_sec = real_ns / NSEC_PER_SEC;
-		tv.tv_usec = (real_ns % NSEC_PER_SEC) / NSEC_PER_USEC;
-
-		if (copy_to_user(optval, &tv, sizeof(tv)))
-			return 0;
-	}
-
-	return 0;
-}
-
-static struct kprobe setsockopt_kp = {
-	.symbol_name = "__x64_sys_setsockopt",
-	.pre_handler = setsockopt_pre,
-};
-
 static struct kprobe *kprobes_arr[] = {
 	&poll_kp, &epoll_wait_kp, &epoll_pwait_kp, &hrtimer_nanosleep_kp,
-	&futex_setup_timer_kp, &pselect6_kp, &ppoll_kp, &setsockopt_kp,
+	&futex_setup_timer_kp, &pselect6_kp, &ppoll_kp,
 };
 
 /* ---- module init/exit ---- */
