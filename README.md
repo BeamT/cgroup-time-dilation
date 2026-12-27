@@ -149,8 +149,8 @@ sudo examples/wifi_echo.py --neighbors 2 --factor 20 \
   interrupted `nanosleep`, or from `select`. `getsockopt` likewise returns a
   socket timeout that is already scaled.
 - **Clear a tag, or unload the module, only after the processes have exited.** One
-  that keeps running keeps its slowed-down clock but gets its waits back at real
-  speed.
+  that keeps running keeps its slowed-down clock while its waits go by the real
+  one, so waiting for a deadline returns at once.
 - **A tag covers one cgroup, not the ones below it.** A container that runs its
   own init system needs each of its cgroups tagged.
 - **Without a working TSC** the kernel's fast clock path can't be scaled, and every
