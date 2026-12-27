@@ -707,6 +707,13 @@ static struct kretprobe vdso_rp = {
 
 static struct kretprobe *kretprobes_arr[] = { &clock_gettime_rp, &gettimeofday_rp, &vdso_rp };
 
+/* The poll family counts milliseconds in an int, and a negative one would mean
+ * "block forever". */
+static int undilate_ms(s64 timeout_ms, u32 factor_permille)
+{
+	return min_t(u64, INT_MAX, div_u64((u64)timeout_ms * factor_permille, 1000));
+}
+
 /* ---- poll: timeout is a plain int (ms) passed by value -- no user memory involved ---- */
 
 static int poll_pre(struct kprobe *p, struct pt_regs *regs)
@@ -723,7 +730,7 @@ static int poll_pre(struct kprobe *p, struct pt_regs *regs)
 	if (timeout_ms <= 0) /* 0 = return immediately, -1 = block forever: nothing to scale */
 		return 0;
 
-	real_regs->dx = (unsigned long)(s64)(undilate_ns((u64)timeout_ms * NSEC_PER_MSEC, e->factor_permille) / NSEC_PER_MSEC);
+	real_regs->dx = undilate_ms(timeout_ms, e->factor_permille);
 	return 0;
 }
 
@@ -748,7 +755,7 @@ static int epoll_wait_pre(struct kprobe *p, struct pt_regs *regs)
 	if (timeout_ms <= 0)
 		return 0;
 
-	real_regs->r10 = (unsigned long)(s64)(undilate_ns((u64)timeout_ms * NSEC_PER_MSEC, e->factor_permille) / NSEC_PER_MSEC);
+	real_regs->r10 = undilate_ms(timeout_ms, e->factor_permille);
 	return 0;
 }
 
@@ -847,42 +854,54 @@ static struct kprobe futex_setup_timer_kp = {
 	.pre_handler = futex_setup_timer_pre,
 };
 
-/* ---- pselect6: the timeout (5th syscall arg, r8) is a relative struct
- * timespec in user memory. glibc's select() is implemented on top of this
- * syscall on x86_64, so this covers both. */
+/* ---- pselect6 and ppoll: a relative struct timespec in user memory. glibc's
+ * select() is implemented on top of pselect6 on x86_64, so this covers it too.
+ *
+ * Unlike the waits above, these are converted in the caller's memory. That is
+ * safe here because the kernel itself overwrites this timespec with the time
+ * remaining, so callers (glibc included) already pass a copy. */
+
+static void undilate_user_timespec(void __user *tsp)
+{
+	struct dilation_entry *e = current_dilation();
+	struct __kernel_timespec ts;
+	u64 real_ns;
+
+	if (!e || !tsp || copy_from_user(&ts, tsp, sizeof(ts)))
+		return;
+	if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= NSEC_PER_SEC)
+		return; /* the kernel rejects it */
+
+	real_ns = undilate_ns(timespec64_to_ns(&(struct timespec64){ ts.tv_sec, ts.tv_nsec }),
+			      e->factor_permille);
+	ts.tv_sec = real_ns / NSEC_PER_SEC;
+	ts.tv_nsec = real_ns % NSEC_PER_SEC;
+	if (copy_to_user(tsp, &ts, sizeof(ts)))
+		return;
+}
 
 static int pselect6_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	struct pt_regs *real_regs = (struct pt_regs *)regs->di;
-	struct dilation_entry *e;
-	void __user *tsp;
-	struct __kernel_timespec ts;
-	u64 requested_ns, real_ns;
-
-	e = current_dilation();
-	if (!e)
-		return 0;
-
 	/* pselect6(nfds=di, readfds=si, writefds=dx, exceptfds=r10, timeout=r8, sigmask=r9) */
-	tsp = (void __user *)real_regs->r8;
-	if (!tsp)
-		return 0;
-	if (copy_from_user(&ts, tsp, sizeof(ts)))
-		return 0;
-
-	requested_ns = (u64)ts.tv_sec * NSEC_PER_SEC + (u64)ts.tv_nsec;
-	real_ns = undilate_ns(requested_ns, e->factor_permille);
-	ts.tv_sec = real_ns / NSEC_PER_SEC;
-	ts.tv_nsec = real_ns % NSEC_PER_SEC;
-
-	if (copy_to_user(tsp, &ts, sizeof(ts)))
-		return 0;
+	undilate_user_timespec((void __user *)((struct pt_regs *)regs->di)->r8);
 	return 0;
 }
 
 static struct kprobe pselect6_kp = {
 	.symbol_name = "__x64_sys_pselect6",
 	.pre_handler = pselect6_pre,
+};
+
+static int ppoll_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	/* ppoll(ufds=di, nfds=si, timeout=dx, sigmask=r10, sigsetsize=r8) */
+	undilate_user_timespec((void __user *)((struct pt_regs *)regs->di)->dx);
+	return 0;
+}
+
+static struct kprobe ppoll_kp = {
+	.symbol_name = "__x64_sys_ppoll",
+	.pre_handler = ppoll_pre,
 };
 
 /* ---- setsockopt: SO_RCVTIMEO/SO_SNDTIMEO -- a per-socket deadline the
@@ -968,7 +987,7 @@ static struct kprobe setsockopt_kp = {
 
 static struct kprobe *kprobes_arr[] = {
 	&poll_kp, &epoll_wait_kp, &epoll_pwait_kp, &hrtimer_nanosleep_kp,
-	&futex_setup_timer_kp, &pselect6_kp, &setsockopt_kp,
+	&futex_setup_timer_kp, &pselect6_kp, &ppoll_kp, &setsockopt_kp,
 };
 
 /* ---- module init/exit ---- */

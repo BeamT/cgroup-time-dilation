@@ -286,6 +286,7 @@ static const struct wait_case wait_cases[] = {
 	{ "pthread_cond_timedwait", w_cond_timedwait, 0, 0 },
 	{ "sem_timedwait", w_sem_timedwait, 0, 0 },
 	{ "poll", w_poll, 0, 0 },
+	{ "ppoll", w_ppoll, 0, 0 },
 	{ "epoll_wait", w_epoll_wait, 0, 0 },
 	{ "epoll_pwait", w_epoll_pwait, 0, 0 },
 	{ "select", w_select, 0, 0 },
@@ -293,7 +294,6 @@ static const struct wait_case wait_cases[] = {
 	{ "SO_RCVTIMEO", w_so_rcvtimeo, 0, 0 },
 	{ "nanosleep forever", w_forever, .forever = 1 },
 	{ "poll INT_MAX", w_poll_max, .forever = 1 },
-	{ "ppoll", w_ppoll, .unhooked = 1 },
 	{ "epoll_pwait2", w_epoll_pwait2, .unhooked = 1 },
 };
 #define N_WAITS (sizeof(wait_cases) / sizeof(wait_cases[0]))
